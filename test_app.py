@@ -266,6 +266,40 @@ class BotLocalTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("December 2033" in p for p in pts))
         self.assertFalse(any("cookies" in p.lower() for p in pts))
 
+    async def test_summary_pages_handles_eight_stocks_without_cutting_html(self):
+        syms = app.DEFAULT_STOCKS
+        app.save_user_config(2026, app.UserConfig(stocks=syms, news_limit=4))
+        fake = {
+            s: app.StockSnapshot(
+                s,
+                f"Very Long Company Name For {s}",
+                "NSE",
+                123.45,
+                1.25,
+                [app.NewsItem(f"Headline for {s} about quarterly earnings and growth", f"https://example.com/{s}?utm_source=x", "Mint", "05 Dec")],
+                prev_close=121.90,
+                day_high=125.00,
+                day_low=120.00,
+                day_open=121.00,
+                move_reason=f"Up +1.25% (day high ₹125.00) — Driver: Headline for {s} about quarterly earnings and growth (Mint)",
+            )
+            for s in syms
+        }
+
+        async def mock_fetch(sym: str, cfg: app.UserConfig):
+            return fake[sym]
+
+        with patch.object(app, "fetch_snapshot", side_effect=mock_fetch):
+            pages = await app.summary_pages(2026, force=True)
+        self.assertGreaterEqual(len(pages), 1)
+        for txt, _ in pages:
+            self.assertLessEqual(len(txt), 4096)
+        combined = "\n".join(txt for txt, _ in pages)
+        for s in syms:
+            self.assertIn(s, combined)
+        self.assertIn("Market Status:", combined)
+        self.assertIsNotNone(pages[-1][1])
+
     def test_resolved_ping_url(self):
         orig = app.SELF_PING_URL
         try:

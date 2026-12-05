@@ -1039,11 +1039,12 @@ def _fmt_pct(pct: float) -> str:
     return f"{pct:+.2f}%"
 
 
-def _fmt_news_line(idx: int, item: NewsItem) -> str:
+def _fmt_news_line(idx: int, item: NewsItem, max_title: int = 120) -> str:
     meta = f"{item.source} · {item.published}" if item.published else item.source
-    safe_url = html.escape(item.link, quote=True)
+    safe_url = html.escape(_clean_article_url(item.link), quote=True)
     prefix = "🚨 " if item.is_emergency else ""
-    return f'  {idx}. {prefix}<a href="{safe_url}">{html.escape(item.title)}</a> <i>({html.escape(meta)})</i>'
+    title = item.title if len(item.title) <= max_title else item.title[: max_title - 1].rsplit(" ", 1)[0] + "…"
+    return f'  {idx}. {prefix}<a href="{safe_url}">{html.escape(title)}</a> <i>({html.escape(meta)})</i>'
 
 
 def _market_status_line(now_ist: datetime | None = None) -> str:
@@ -1057,7 +1058,45 @@ def _market_status_line(now_ist: datetime | None = None) -> str:
     return f"\n🔴 <b>Market Status: <u>CLOSED</u></b> <i>({note} · {now.strftime('%I:%M %p IST')})</i>"
 
 
-def _render_large_summary(snaps: list[StockSnapshot], cfg: UserConfig, news_per_stock: int) -> str:
+def _render_stock_card(s: StockSnapshot, news_per_stock: int, compact: bool = False) -> str:
+    card: list[str] = []
+    if not compact:
+        card.append("━━━━━━━━━━━━━━━━━━")
+    card.append(f"📌 <b>{html.escape(s.name)}</b> (<code>{html.escape(s.symbol)}</code> · {s.exchange})")
+    if s.price > 0:
+        prev_txt = f" | Prev: ₹{s.prev_close:,.2f}" if s.prev_close > 0 else ""
+        range_txt = ""
+        if compact and s.day_low > 0 and s.day_high > 0:
+            range_txt = f" | ₹{s.day_low:,.2f}–₹{s.day_high:,.2f}"
+        card.append(f"💰 <b>₹{s.price:,.2f}</b> ({_fmt_pct(s.change_pct)}{prev_txt}{range_txt})")
+        if not compact and s.day_low > 0 and s.day_high > 0:
+            open_txt = f" | Open: ₹{s.day_open:,.2f}" if s.day_open > 0 else ""
+            card.append(f"📊 Range: ₹{s.day_low:,.2f} – ₹{s.day_high:,.2f}{open_txt}")
+    else:
+        card.append("💰 Price: ⚠️ Unavailable")
+
+    if s.move_reason:
+        reason = s.move_reason
+        if compact and len(reason) > 125:
+            reason = reason[:124].rsplit(" ", 1)[0] + "…"
+        card.append(f"🧭 <b>Today:</b> {html.escape(reason)}")
+
+    if s.news and news_per_stock > 0:
+        if not compact:
+            card.append("🗞 <b>News:</b>")
+        for idx, item in enumerate(s.news[:news_per_stock], start=1):
+            card.append(_fmt_news_line(idx, item, max_title=95 if compact else 140))
+    elif s.emergency_news:
+        for item in s.emergency_news[:1]:
+            meta = f"{item.source} · {item.published}" if item.published else item.source
+            safe_url = html.escape(_clean_article_url(item.link), quote=True)
+            card.append(f'🚨 <b>Emergency:</b> <a href="{safe_url}">{html.escape(item.title)}</a> <i>({html.escape(meta)})</i>')
+    elif news_per_stock > 0 and not compact:
+        card.append("🗞 <i>No recent news found.</i>")
+    return "\n".join(card)
+
+
+def _render_large_summary(snaps: list[StockSnapshot], cfg: UserConfig, news_per_stock: int, compact: bool = False) -> str:
     alerts = [s for s in snaps if abs(s.change_pct) >= cfg.alert_pct]
     emergencies = [(s.symbol, item) for s in snaps for item in s.emergency_news]
     lines = [
@@ -1068,56 +1107,25 @@ def _render_large_summary(snaps: list[StockSnapshot], cfg: UserConfig, news_per_
         lines.append("\n🚨 <b>Emergency News:</b>")
         for sym, item in emergencies:
             meta = f"{item.source} · {item.published}" if item.published else item.source
-            safe_url = html.escape(item.link, quote=True)
+            safe_url = html.escape(_clean_article_url(item.link), quote=True)
             lines.append(f'• <b>{html.escape(sym)}</b>: <a href="{safe_url}">{html.escape(item.title)}</a> <i>({html.escape(meta)})</i>')
     if alerts:
         lines.append("⚡ Big movers: " + ", ".join(f"<b>{s.symbol.split('.')[0]}</b> ({s.change_pct:+.2f}%)" for s in alerts))
 
     for s in snaps:
-        lines.append("\n━━━━━━━━━━━━━━━━━━")
-        lines.append(f"📌 <b>{html.escape(s.name)}</b> (<code>{html.escape(s.symbol)}</code> · {s.exchange})")
-        if s.price > 0:
-            prev_txt = f" | Prev: ₹{s.prev_close:,.2f}" if s.prev_close > 0 else ""
-            lines.append(f"💰 Price: <b>₹{s.price:,.2f}</b> ({_fmt_pct(s.change_pct)}{prev_txt})")
-            if s.day_low > 0 and s.day_high > 0:
-                open_txt = f" | Open: ₹{s.day_open:,.2f}" if s.day_open > 0 else ""
-                lines.append(f"📊 Range: ₹{s.day_low:,.2f} – ₹{s.day_high:,.2f}{open_txt}")
-        else:
-            lines.append("💰 Price: ⚠️ Unavailable")
-
-        if s.move_reason:
-            lines.append(f"🧭 <b>Today:</b> {html.escape(s.move_reason)}")
-
-        if s.news and news_per_stock > 0:
-            lines.append("🗞 <b>News:</b>")
-            for idx, item in enumerate(s.news[:news_per_stock], start=1):
-                lines.append(_fmt_news_line(idx, item))
-        elif s.emergency_news:
-            for item in s.emergency_news[:1]:
-                meta = f"{item.source} · {item.published}" if item.published else item.source
-                safe_url = html.escape(item.link, quote=True)
-                lines.append(f'🚨 <b>Emergency:</b> <a href="{safe_url}">{html.escape(item.title)}</a> <i>({html.escape(meta)})</i>')
-        elif news_per_stock > 0:
-            lines.append("🗞 <i>No recent news found.</i>")
+        lines.append("")
+        lines.append(_render_stock_card(s, news_per_stock, compact=compact))
 
     lines.append(_market_status_line())
     return "\n".join(lines)
 
 
-async def summary_ui(user_id: int, force: bool = False) -> tuple[str, InlineKeyboardMarkup]:
+async def summary_pages(user_id: int, force: bool = False) -> list[tuple[str, InlineKeyboardMarkup | None]]:
     cfg = load_user_config(user_id)
     snaps = await refresh_snapshots(user_id, cfg, force=force)
     if not snaps:
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("⚙️ Settings", callback_data="cfg:home")]])
-        return "📊 <b>Portfolio Summary</b>\n\nNo stocks added yet. Open <b>Settings</b> to add NSE/BSE stocks.", kb
-
-    # Fit detailed summary cleanly within Telegram's 4096-char message limit.
-    text = ""
-    for limit in range(cfg.news_limit, -1, -1):
-        candidate = _render_large_summary(snaps, cfg, limit)
-        if len(candidate) <= 4000 or limit == 0:
-            text = candidate[:4090]
-            break
+        return [("📊 <b>Portfolio Summary</b>\n\nNo stocks added yet. Open <b>Settings</b> to add NSE/BSE stocks.", kb)]
 
     stock_btns = [
         InlineKeyboardButton(
@@ -1131,7 +1139,51 @@ async def summary_ui(user_id: int, force: bool = False) -> tuple[str, InlineKeyb
         InlineKeyboardButton("🔄 Refresh", callback_data="menu:refresh"),
         InlineKeyboardButton("⚙️ Settings", callback_data="cfg:home"),
     ])
-    return text, InlineKeyboardMarkup(rows)
+    kb = InlineKeyboardMarkup(rows)
+
+    # First try fitting everything cleanly in 1 message (full layout, then compact layout).
+    attempts: list[tuple[int, bool]] = [(lim, False) for lim in range(cfg.news_limit, 0, -1)]
+    attempts.append((0, False))
+    attempts.extend((lim, True) for lim in (min(cfg.news_limit, 2), 1, 0))
+    for limit, compact in attempts:
+        candidate = _render_large_summary(snaps, cfg, limit, compact=compact)
+        if len(candidate) <= 4000:
+            return [(candidate, kb)]
+
+    # If portfolio is very large, split cleanly at stock card boundaries (never chop HTML tags mid-card).
+    alerts = [s for s in snaps if abs(s.change_pct) >= cfg.alert_pct]
+    header_lines = [
+        "📊 <b>Invested Stocks — Detailed Summary</b>",
+        f"Tracked: <b>{len(snaps)}</b> | News/stock: <b>{cfg.news_limit}</b> | Alert: <b>±{cfg.alert_pct}%</b>",
+    ]
+    if alerts:
+        header_lines.append("⚡ Big movers: " + ", ".join(f"<b>{s.symbol.split('.')[0]}</b> ({s.change_pct:+.2f}%)" for s in alerts))
+    header = "\n".join(header_lines)
+    footer = _market_status_line()
+    cards = [_render_stock_card(s, 1 if len(snaps) <= 10 else 0, compact=True) for s in snaps]
+
+    pages: list[str] = []
+    cur = header
+    for card in cards:
+        nxt = f"{cur}\n\n{card}" if cur else card
+        if len(nxt) <= 3900:
+            cur = nxt
+        else:
+            if cur:
+                pages.append(cur)
+            cur = card
+    if cur:
+        pages.append(cur)
+    pages[-1] = f"{pages[-1]}\n{footer}"
+    return [(txt, kb if i == len(pages) - 1 else None) for i, txt in enumerate(pages)]
+
+
+async def summary_ui(user_id: int, force: bool = False) -> tuple[str, InlineKeyboardMarkup]:
+    pages = await summary_pages(user_id, force=force)
+    txt, kb = pages[0]
+    if kb is None:
+        kb = pages[-1][1]
+    return txt, kb
 
 
 def _format_article_block(idx: int, item: NewsItem, pts_limit: int = 4) -> str:
@@ -1271,8 +1323,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     uid = update.effective_user.id
     PENDING_INPUT.pop(uid, None)
-    text, kb = await summary_ui(uid, force=True)
-    await update.message.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+    pages = await summary_pages(uid, force=True)
+    for txt, kb in pages:
+        await update.message.reply_text(txt, reply_markup=kb, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
 
 
 async def cmd_custom_func(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1340,12 +1393,30 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     if data == "menu:home":
         PENDING_INPUT.pop(uid, None)
-        text, kb = await summary_ui(uid, force=False)
-        await _safe_edit(q, text, reply_markup=kb, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+        pages = await summary_pages(uid, force=False)
+        first_txt, first_kb = pages[0]
+        await _safe_edit(q, first_txt, reply_markup=first_kb, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+        for extra_txt, extra_kb in pages[1:]:
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id,
+                text=extra_txt,
+                reply_markup=extra_kb,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
     elif data == "menu:refresh":
         PENDING_INPUT.pop(uid, None)
-        text, kb = await summary_ui(uid, force=True)
-        await _safe_edit(q, text, reply_markup=kb, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+        pages = await summary_pages(uid, force=True)
+        first_txt, first_kb = pages[0]
+        await _safe_edit(q, first_txt, reply_markup=first_kb, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+        for extra_txt, extra_kb in pages[1:]:
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id,
+                text=extra_txt,
+                reply_markup=extra_kb,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
     elif data.startswith("stk:"):
         sym = data.split(":", 1)[1]
         if sym not in SNAPSHOT_CACHE.get(uid, {}):
@@ -1542,8 +1613,9 @@ async def _bot_loop() -> None:
                 asyncio.create_task(summary_ui(ALLOWED_USER_ID, force=True))
             if ping_task is None or ping_task.done():
                 ping_task = asyncio.create_task(_self_ping_loop())
-            while True:
-                await asyncio.sleep(3600)
+            while app.updater.running and app.running:
+                await asyncio.sleep(5)
+            logger.warning("Bot polling stopped; restarting loop...")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
