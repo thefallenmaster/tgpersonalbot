@@ -105,6 +105,7 @@ class NewsItem:
     is_emergency: bool = False
     resolved_url: str = ""
     summary_points: list[str] = field(default_factory=list)
+    rss_summary: str = ""
 
 
 @dataclass
@@ -410,16 +411,60 @@ def _parse_pub_date(raw_date: str | None) -> tuple[str, float]:
         return "", 0.0
 
 
-async def _fetch_news_rss(query_text: str, limit: int) -> list[NewsItem]:
+async def _fetch_bing_news_rss(query_text: str) -> list[NewsItem]:
+    encoded = urllib.parse.quote(f"{query_text} India stock")
+    url = f"https://www.bing.com/news/search?q={encoded}&format=rss&mkt=en-IN"
+    out: list[NewsItem] = []
+    try:
+        resp = await _get_http_client().get(url, timeout=5.0)
+        resp.raise_for_status()
+        root = ET.fromstring(resp.text)
+        now_ts = time.time()
+        for item in root.findall("./channel/item")[:15]:
+            raw_title = html.unescape(item.findtext("title") or "Untitled").strip()
+            raw_link = (item.findtext("link") or "").strip()
+            q_params = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(raw_link).query))
+            direct_url = q_params.get("url") or raw_link
+            if not direct_url.startswith("http"):
+                continue
+            source = ""
+            for child in item:
+                if child.tag.endswith("Source") and child.text:
+                    source = child.text.strip()
+                    break
+            if not source:
+                source = urllib.parse.urlsplit(direct_url).netloc.removeprefix("www.") or "News"
+            desc = _clean_sentence(html.unescape(item.findtext("description") or ""))
+            published, published_ts = _parse_pub_date(item.findtext("pubDate"))
+            # Keep recent items (within 30 days) so old Bing archives don't crowd out current news.
+            if published_ts and (now_ts - published_ts) > 30 * 86400:
+                continue
+            out.append(
+                NewsItem(
+                    title=raw_title[:160],
+                    link=direct_url,
+                    source=source,
+                    published=published,
+                    published_ts=published_ts,
+                    resolved_url=direct_url,
+                    rss_summary=desc,
+                )
+            )
+    except Exception as exc:
+        logger.debug("Bing RSS fetch failed for %r: %s", query_text, exc)
+    return out
+
+
+async def _fetch_google_news_rss(query_text: str) -> list[NewsItem]:
     items: list[NewsItem] = []
     for query in (f"{query_text} India stock when:7d", f"{query_text} India stock"):
         encoded = urllib.parse.quote(query)
         url = f"https://news.google.com/rss/search?q={encoded}&hl=en-IN&gl=IN&ceid=IN:en"
         try:
-            resp = await _get_http_client().get(url)
+            resp = await _get_http_client().get(url, timeout=5.0)
             resp.raise_for_status()
             root = ET.fromstring(resp.text)
-            for item in root.findall("./channel/item")[:20]:
+            for item in root.findall("./channel/item")[:15]:
                 raw_title = html.unescape(item.findtext("title") or "Untitled")
                 link = (item.findtext("link") or "").strip()
                 src_el = item.find("source")
@@ -440,10 +485,27 @@ async def _fetch_news_rss(query_text: str, limit: int) -> list[NewsItem]:
             if items:
                 break
         except Exception as exc:
-            logger.warning("RSS fetch failed for %r: %s", query, exc)
+            logger.warning("Google RSS fetch failed for %r: %s", query, exc)
+    return items
 
-    items.sort(key=lambda x: x.published_ts, reverse=True)
-    return items[:limit]
+
+async def _fetch_news_rss(query_text: str, limit: int) -> list[NewsItem]:
+    bing_items, google_items = await asyncio.gather(
+        _fetch_bing_news_rss(query_text),
+        _fetch_google_news_rss(query_text),
+    )
+    bing_items.sort(key=lambda x: x.published_ts, reverse=True)
+    google_items.sort(key=lambda x: x.published_ts, reverse=True)
+
+    # Prefer direct-URL Bing items first (works on cloud/Render IPs without Google 429), then Google items.
+    merged: list[NewsItem] = []
+    seen_titles: set[str] = set()
+    for item in bing_items + google_items:
+        key = re.sub(r"\W+", "", item.title.lower())[:45]
+        if key and key not in seen_titles:
+            seen_titles.add(key)
+            merged.append(item)
+    return merged[:limit]
 
 
 def _stock_terms(symbol: str, name: str, custom_kw: str = "") -> list[str]:
@@ -701,14 +763,13 @@ async def _decode_google_news_url(gn_url: str) -> str:
         async with _GN_SEM:
             if gn_url in DECODE_CACHE:
                 return DECODE_CACHE[gn_url]
-            for attempt in range(3):
-                resp = await client.get(gn_url, timeout=5.0)
-                if resp.status_code == 429 and attempt < 2:
-                    await asyncio.sleep(1.0 * (attempt + 1))
+            for attempt in range(2):
+                resp = await client.get(gn_url, timeout=4.5)
+                if resp.status_code == 429 and attempt == 0:
+                    await asyncio.sleep(0.5)
                     continue
                 break
-            await asyncio.sleep(0.35)
-            if resp.status_code != 200:
+            if resp.status_code != 200 or "google.com/sorry" in str(resp.url):
                 return gn_url
             if "news.google.com/" not in str(resp.url):
                 DECODE_CACHE[gn_url] = str(resp.url)
@@ -719,7 +780,9 @@ async def _decode_google_news_url(gn_url: str) -> str:
                 return gn_url
             obj = json.loads(str(wiz["data-p"]).replace("%.@.", '["garturlreq",'))
             payload = {"f.req": json.dumps([[["Fbv4je", json.dumps(obj[:-6] + obj[-2:]), "null", "generic"]]])}
-            dec = await client.post("https://news.google.com/_/DotsSplashUi/data/batchexecute", data=payload, timeout=5.0)
+            dec = await client.post("https://news.google.com/_/DotsSplashUi/data/batchexecute", data=payload, timeout=4.5)
+            if dec.status_code != 200 or "google.com/sorry" in str(dec.url):
+                return gn_url
             for line in dec.text.splitlines():
                 if "garturlres" in line:
                     inner = json.loads(json.loads(line)[0][2])
@@ -739,7 +802,7 @@ async def _enrich_article(item: NewsItem) -> None:
         item.resolved_url, item.summary_points = cached[0], list(cached[1])
         return
 
-    resolved = await _decode_google_news_url(item.link)
+    resolved = item.resolved_url or await _decode_google_news_url(item.link)
     points: list[str] = []
     fetched_ok = False
     if resolved and "news.google.com/" not in resolved:
@@ -761,7 +824,7 @@ async def _enrich_article(item: NewsItem) -> None:
             logger.debug("Article fetch failed for %s: %s", resolved, exc)
 
     if not points:
-        points = [item.title]
+        points = [item.rss_summary] if item.rss_summary else [item.title]
     item.resolved_url = resolved or item.link
     item.summary_points = points[:4]
     if fetched_ok and "news.google.com/" not in item.resolved_url:
