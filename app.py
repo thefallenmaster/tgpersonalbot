@@ -93,6 +93,34 @@ _CATALYST_RE = re.compile(
     re.IGNORECASE,
 )
 _STOP_NAME_WORDS = {"limited", "ltd", "india", "industries", "services", "office", "parks", "business", "reit", "corp", "company"}
+_NON_ENGLISH_SCRIPT_RE = re.compile(r"[\u0400-\u04FF\u0600-\u06FF\u0900-\u0DFF\u4E00-\u9FFF]")
+_NON_ENGLISH_HOSTS = (
+    "aajtak.in",
+    "abplive.com",
+    "jagran.com",
+    "amarujala.com",
+    "bhaskar.com",
+    "navbharattimes.indiatimes.com",
+    "zeenews.india.com/hindi",
+    "hindi.",
+    "/hindi/",
+    "ad-hoc-news.de",
+)
+
+
+def _is_english_text(text: str) -> bool:
+    if not text or _NON_ENGLISH_SCRIPT_RE.search(text):
+        return False
+    letters = [ch for ch in text if ch.isalpha()]
+    if not letters:
+        return True
+    ascii_letters = sum(1 for ch in letters if "a" <= ch.lower() <= "z")
+    return (ascii_letters / len(letters)) >= 0.85
+
+
+def _is_english_url(url: str) -> bool:
+    low = url.lower()
+    return not any(h in low for h in _NON_ENGLISH_HOSTS)
 
 
 @dataclass
@@ -122,6 +150,7 @@ class StockSnapshot:
     day_open: float = 0.0
     move_reason: str = ""
     emergency_news: list[NewsItem] = field(default_factory=list)
+    backup_news: list[NewsItem] = field(default_factory=list)
 
 
 @dataclass
@@ -412,46 +441,54 @@ def _parse_pub_date(raw_date: str | None) -> tuple[str, float]:
 
 
 async def _fetch_bing_news_rss(query_text: str) -> list[NewsItem]:
-    encoded = urllib.parse.quote(f"{query_text} India stock")
-    url = f"https://www.bing.com/news/search?q={encoded}&format=rss&mkt=en-IN"
     out: list[NewsItem] = []
-    try:
-        resp = await _get_http_client().get(url, timeout=5.0)
-        resp.raise_for_status()
-        root = ET.fromstring(resp.text)
-        now_ts = time.time()
-        for item in root.findall("./channel/item")[:15]:
-            raw_title = html.unescape(item.findtext("title") or "Untitled").strip()
-            raw_link = (item.findtext("link") or "").strip()
-            q_params = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(raw_link).query))
-            direct_url = q_params.get("url") or raw_link
-            if not direct_url.startswith("http"):
-                continue
-            source = ""
-            for child in item:
-                if child.tag.endswith("Source") and child.text:
-                    source = child.text.strip()
-                    break
-            if not source:
-                source = urllib.parse.urlsplit(direct_url).netloc.removeprefix("www.") or "News"
-            desc = _clean_sentence(html.unescape(item.findtext("description") or ""))
-            published, published_ts = _parse_pub_date(item.findtext("pubDate"))
-            # Keep recent items (within 30 days) so old Bing archives don't crowd out current news.
-            if published_ts and (now_ts - published_ts) > 30 * 86400:
-                continue
-            out.append(
-                NewsItem(
-                    title=raw_title[:160],
-                    link=direct_url,
-                    source=source,
-                    published=published,
-                    published_ts=published_ts,
-                    resolved_url=direct_url,
-                    rss_summary=desc,
+    seen_urls: set[str] = set()
+    now_ts = time.time()
+    for suffix in ("India stock", "stock news"):
+        encoded = urllib.parse.quote(f"{query_text} {suffix}")
+        url = f"https://www.bing.com/news/search?q={encoded}&format=rss&mkt=en-IN"
+        try:
+            resp = await _get_http_client().get(url, timeout=5.0)
+            resp.raise_for_status()
+            root = ET.fromstring(resp.text)
+            for item in root.findall("./channel/item")[:15]:
+                raw_title = html.unescape(item.findtext("title") or "Untitled").strip()
+                raw_link = (item.findtext("link") or "").strip()
+                q_params = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(raw_link).query))
+                direct_url = q_params.get("url") or raw_link
+                if not direct_url.startswith("http") or direct_url in seen_urls:
+                    continue
+                if not _is_english_url(direct_url) or not _is_english_text(raw_title):
+                    continue
+                source = ""
+                for child in item:
+                    if child.tag.endswith("Source") and child.text:
+                        source = child.text.strip()
+                        break
+                if not source:
+                    source = urllib.parse.urlsplit(direct_url).netloc.removeprefix("www.") or "News"
+                desc = _clean_sentence(html.unescape(item.findtext("description") or ""))
+                if desc and not _is_english_text(desc):
+                    continue
+                published, published_ts = _parse_pub_date(item.findtext("pubDate"))
+                if published_ts and (now_ts - published_ts) > 30 * 86400:
+                    continue
+                seen_urls.add(direct_url)
+                out.append(
+                    NewsItem(
+                        title=raw_title[:160],
+                        link=direct_url,
+                        source=source,
+                        published=published,
+                        published_ts=published_ts,
+                        resolved_url=direct_url,
+                        rss_summary=desc,
+                    )
                 )
-            )
-    except Exception as exc:
-        logger.debug("Bing RSS fetch failed for %r: %s", query_text, exc)
+            if len(out) >= 5:
+                break
+        except Exception as exc:
+            logger.debug("Bing RSS fetch failed for %r: %s", query_text, exc)
     return out
 
 
@@ -471,6 +508,8 @@ async def _fetch_google_news_rss(query_text: str) -> list[NewsItem]:
                 source = src_el.text.strip() if src_el is not None and src_el.text else "News"
                 if f" - {source}" in raw_title:
                     raw_title = raw_title.rsplit(f" - {source}", 1)[0]
+                if not _is_english_text(raw_title) or not _is_english_url(link):
+                    continue
                 published, published_ts = _parse_pub_date(item.findtext("pubDate"))
                 if link.startswith("http"):
                     items.append(
@@ -489,9 +528,9 @@ async def _fetch_google_news_rss(query_text: str) -> list[NewsItem]:
     return items
 
 
-async def _fetch_news_rss(query_text: str, limit: int) -> list[NewsItem]:
+async def _fetch_news_rss(query_text: str, limit: int, bing_query: str | None = None) -> list[NewsItem]:
     bing_items, google_items = await asyncio.gather(
-        _fetch_bing_news_rss(query_text),
+        _fetch_bing_news_rss(bing_query or query_text),
         _fetch_google_news_rss(query_text),
     )
     bing_items.sort(key=lambda x: x.published_ts, reverse=True)
@@ -612,19 +651,19 @@ def _analyze_news_and_move(
         u = (it.resolved_url or it.link).lower()
         return not any(h in u for h in _LOW_EXTRACT_HOSTS)
 
-    display_news = list(emergency_news)
+    ranked: list[NewsItem] = list(emergency_news)
     for prefer_rich in (True, False):
         for item in news_pool:
-            if item not in display_news and not _SEO_NOISE_RE.search(item.title) and _is_stock_relevant(item.title, terms, symbol):
+            if item not in ranked and not _SEO_NOISE_RE.search(item.title) and _is_stock_relevant(item.title, terms, symbol):
                 if not prefer_rich or _is_rich_host(item):
-                    display_news.append(item)
+                    ranked.append(item)
     for item in news_pool:
-        if item not in display_news and not _SEO_NOISE_RE.search(item.title):
-            display_news.append(item)
+        if item not in ranked and not _SEO_NOISE_RE.search(item.title):
+            ranked.append(item)
     for item in news_pool:
-        if item not in display_news:
-            display_news.append(item)
-    return display_news[:news_limit], emergency_news, move_reason
+        if item not in ranked:
+            ranked.append(item)
+    return ranked[:news_limit], ranked[news_limit:], emergency_news, move_reason
 
 
 async def validate_ticker(symbol: str) -> bool:
@@ -745,7 +784,7 @@ def _extract_4_points(html_text: str, title: str, source: str = "") -> list[str]
             s = _clean_sentence(raw_s)
             if not (35 <= len(s) <= 450) or s.endswith("?") or s.endswith("..."):
                 continue
-            if _ARTICLE_BOILERPLATE_RE.search(s):
+            if not _is_english_text(s) or _ARTICLE_BOILERPLATE_RE.search(s):
                 continue
             key = re.sub(r"\W+", "", s.lower())[:45]
             if not key or key in seen or key == title_key:
@@ -762,7 +801,7 @@ def _extract_4_points(html_text: str, title: str, source: str = "") -> list[str]
     if len(sents) <= 4:
         return sents
 
-    # Pick one high-signal full sentence from each quarter, preferring concise complete sentences.
+    # Pick 1 high-signal sentence from each quarter (4 lines), plus a 5th key numeric/catalyst point if available.
     n = len(sents)
     picked: list[str] = []
     for q in range(4):
@@ -773,7 +812,10 @@ def _extract_4_points(html_text: str, title: str, source: str = "") -> list[str]
             key=lambda x: (2.0 if re.search(r"[₹%0-9]", x) else 0.0) + (1.5 if len(x) <= 200 else 0.0) - len(x) / 500.0,
         )
         picked.append(cand)
-    return picked
+    extra = [s for s in sents if s not in picked and re.search(r"[₹%0-9]", s) and len(s) <= 200]
+    if extra:
+        picked.append(extra[0])
+    return picked[:5]
 
 
 _GN_SEM = asyncio.Semaphore(1)
@@ -853,14 +895,26 @@ async def _enrich_article(item: NewsItem) -> None:
         fallback_src = [_clean_sentence(item.rss_summary)] if item.rss_summary else [_clean_sentence(item.title)]
         points = _expand_to_4_lines([p for p in fallback_src if p]) or [_clean_sentence(item.title)]
     item.resolved_url = resolved or item.link
-    item.summary_points = points[:4]
+    item.summary_points = points[:5]
     if fetched_ok and "news.google.com/" not in item.resolved_url:
         ARTICLE_CACHE[item.link] = (item.resolved_url, list(item.summary_points))
 
 
 async def ensure_article_summaries(snap: StockSnapshot) -> None:
-    if snap.news:
-        await asyncio.gather(*(_enrich_article(item) for item in snap.news), return_exceptions=True)
+    if not snap.news:
+        return
+    await asyncio.gather(*(_enrich_article(item) for item in snap.news), return_exceptions=True)
+
+    # Promote working backup articles if any primary article failed extraction (< 4 points).
+    weak_idx = [i for i, it in enumerate(snap.news) if len(it.summary_points) < 4]
+    if weak_idx and snap.backup_news:
+        candidates = snap.backup_news[: max(4, len(weak_idx) * 2)]
+        await asyncio.gather(*(_enrich_article(item) for item in candidates), return_exceptions=True)
+        strong = [it for it in candidates if len(it.summary_points) >= 4]
+        for idx in weak_idx:
+            if not strong:
+                break
+            snap.news[idx] = strong.pop(0)
 
 
 async def fetch_snapshot(symbol: str, cfg: UserConfig) -> StockSnapshot:
@@ -868,12 +922,14 @@ async def fetch_snapshot(symbol: str, cfg: UserConfig) -> StockSnapshot:
     base = symbol.split(".")[0]
     custom_kw = cfg.keywords.get(symbol, "")
     query_str = custom_kw or base
+    cached_name = NAME_CACHE.get(symbol, "")
+    bing_q = custom_kw or (re.sub(r"\b(The|Limited|Ltd\.?)\b", "", cached_name, flags=re.I).strip() if cached_name else base)
     quote_res, news_pool = await asyncio.gather(
         _fetch_quote(symbol),
-        _fetch_news_rss(query_str, max(cfg.news_limit, 12)),
+        _fetch_news_rss(query_str, max(cfg.news_limit, 15), bing_query=bing_q),
     )
     name, price, pct, prev_close, day_high, day_low, day_open = quote_res
-    news, emergency_news, move_reason = _analyze_news_and_move(
+    news, backup_news, emergency_news, move_reason = _analyze_news_and_move(
         symbol=symbol,
         name=name,
         price=price,
@@ -898,6 +954,7 @@ async def fetch_snapshot(symbol: str, cfg: UserConfig) -> StockSnapshot:
         day_open=day_open,
         move_reason=move_reason,
         emergency_news=emergency_news,
+        backup_news=backup_news,
     )
 
 
@@ -1101,23 +1158,24 @@ def stock_detail_ui(user_id: int, symbol: str) -> tuple[str, InlineKeyboardMarku
     if not snap.news:
         return f"{header}\n<i>No headlines found.</i>\n{footer}", back_kb
 
-    # Always fit in one Telegram message (<= 4096 chars) without cutting sentences mid-way.
-    for pts_limit in (4, 3, 2, 1):
+    # Fit in one Telegram message (<= 4096 chars), keeping at least 4 points per shown article.
+    for pts_limit in (5, 4):
         blocks = [_format_article_block(idx, item, pts_limit) for idx, item in enumerate(snap.news, start=1)]
         candidate = f"{header}\n\n" + "\n\n".join(blocks) + f"\n{footer}"
-        if len(candidate) <= 4050 or pts_limit == 1:
-            if len(candidate) <= 4090:
-                return candidate, back_kb
-            # If still > 4090 even at 1 point/article, keep as many full articles as fit.
-            cur = header
-            for blk in blocks:
-                nxt = f"{cur}\n\n{blk}"
-                if len(nxt) + len(footer) + 2 <= 4090:
-                    cur = nxt
-                else:
-                    break
-            return f"{cur}\n{footer}", back_kb
-    return f"{header}\n{footer}", back_kb
+        if len(candidate) <= 4090:
+            return candidate, back_kb
+
+    blocks = [_format_article_block(idx, item, 4) for idx, item in enumerate(snap.news, start=1)]
+    cur = header
+    for blk in blocks:
+        nxt = f"{cur}\n\n{blk}"
+        if len(nxt) + len(footer) + 2 <= 4090:
+            cur = nxt
+        else:
+            break
+    if cur == header and blocks:
+        cur = f"{header}\n\n{blocks[0][: 4080 - len(header) - len(footer)]}"
+    return f"{cur}\n{footer}", back_kb
 
 
 def stock_detail_pages(user_id: int, symbol: str) -> list[tuple[str, InlineKeyboardMarkup | None]]:

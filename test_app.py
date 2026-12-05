@@ -215,7 +215,7 @@ class BotLocalTests(unittest.IsolatedAsyncioTestCase):
             app.NewsItem("SEBI fines unrelated firm XYZ", "https://example.com/other", "ET", "05 Dec", now - 3600),
             app.NewsItem("TCS announces routine cloud partnership", "https://example.com/tcs", "Mint", "05 Dec", now - 7200),
         ]
-        news, emerg, reason = app._analyze_news_and_move(
+        news, _, emerg, reason = app._analyze_news_and_move(
             "TCS.NS", "Tata Consultancy Services Limited", 2500.0, 0.0, 2500.0, 2510.0, 2495.0, pool_flat, 4
         )
         self.assertEqual(emerg, [])
@@ -227,7 +227,7 @@ class BotLocalTests(unittest.IsolatedAsyncioTestCase):
             app.NewsItem("SEBI imposes penalty on Infosys over disclosure lapse", "https://example.com/e1", "Reuters", "05 Dec", now - 1800),
             app.NewsItem("Infosys shares slump 4% after SEBI notice", "https://example.com/e2", "Mint", "05 Dec", now - 1200),
         ]
-        news2, emerg2, reason2 = app._analyze_news_and_move(
+        news2, _, emerg2, reason2 = app._analyze_news_and_move(
             "INFY.NS", "Infosys Limited", 1500.0, -4.0, 1562.5, 1550.0, 1495.0, pool_emerg, 4
         )
         self.assertEqual(len(emerg2), 2)
@@ -265,6 +265,12 @@ class BotLocalTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("MIBOR OIS" in p for p in pts))
         self.assertTrue(any("December 2033" in p for p in pts))
         self.assertFalse(any("cookies" in p.lower() for p in pts))
+
+    def test_english_only_filters_hindi_and_foreign_text(self):
+        self.assertFalse(app._is_english_text("ज्योती लैब्स शेयर प्राइस आज"))
+        self.assertFalse(app._is_english_url("https://www.aajtak.in/business/stock/xyz"))
+        self.assertTrue(app._is_english_text("Jyothy Labs completes Rs 147 crore buyback."))
+        self.assertTrue(app._is_english_url("https://www.livemint.com/market/jyothy-labs"))
 
     def test_clean_sentence_strips_markdown_artifacts(self):
         raw = "## **ITC** announced __major__ deal with [Vahdam](https://example.com) and **expanded** retail."
