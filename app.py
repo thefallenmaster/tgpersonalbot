@@ -65,6 +65,8 @@ ALLOWED_USER_ID = int(ALLOWED_USER_ID_RAW) if ALLOWED_USER_ID_RAW.isdigit() else
 
 UPSTASH_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").strip()
 UPSTASH_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "").strip()
+SELF_PING_URL = (os.environ.get("SELF_PING_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").strip()
+SELF_PING_INTERVAL = max(60, int(os.environ.get("SELF_PING_INTERVAL", "300")))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.environ.get("STATE_FILE", os.path.join(BASE_DIR, "bot_state.json"))
 
@@ -1490,9 +1492,31 @@ async def _on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.warning("Telegram handler error: %s", context.error)
 
 
+def _resolved_ping_url() -> str:
+    if not SELF_PING_URL:
+        return ""
+    base = SELF_PING_URL.rstrip("/")
+    return base if base.endswith("/health") else f"{base}/health"
+
+
+async def _self_ping_loop() -> None:
+    url = _resolved_ping_url()
+    if not url:
+        return
+    logger.info("Self-ping enabled: %s every %ss", url, SELF_PING_INTERVAL)
+    while True:
+        await asyncio.sleep(SELF_PING_INTERVAL)
+        try:
+            resp = await _get_http_client().get(url, timeout=8.0)
+            logger.debug("Self-ping %s -> %s", url, resp.status_code)
+        except Exception as exc:
+            logger.warning("Self-ping failed for %s: %s", url, exc)
+
+
 async def _bot_loop() -> None:
     if not BOT_TOKEN:
         raise RuntimeError("Set BOT_TOKEN environment variable.")
+    ping_task: asyncio.Task | None = None
     while True:
         req = HTTPXRequest(
             connection_pool_size=8,
@@ -1516,6 +1540,8 @@ async def _bot_loop() -> None:
             await app.updater.start_polling(drop_pending_updates=True)
             if ALLOWED_USER_ID is not None:
                 asyncio.create_task(summary_ui(ALLOWED_USER_ID, force=True))
+            if ping_task is None or ping_task.done():
+                ping_task = asyncio.create_task(_self_ping_loop())
             while True:
                 await asyncio.sleep(3600)
         except asyncio.CancelledError:

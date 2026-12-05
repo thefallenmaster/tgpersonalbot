@@ -266,6 +266,18 @@ class BotLocalTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("December 2033" in p for p in pts))
         self.assertFalse(any("cookies" in p.lower() for p in pts))
 
+    def test_resolved_ping_url(self):
+        orig = app.SELF_PING_URL
+        try:
+            app.SELF_PING_URL = ""
+            self.assertEqual(app._resolved_ping_url(), "")
+            app.SELF_PING_URL = "https://tgpersonalbot.onrender.com/"
+            self.assertEqual(app._resolved_ping_url(), "https://tgpersonalbot.onrender.com/health")
+            app.SELF_PING_URL = "https://tgpersonalbot.onrender.com/health"
+            self.assertEqual(app._resolved_ping_url(), "https://tgpersonalbot.onrender.com/health")
+        finally:
+            app.SELF_PING_URL = orig
+
     def test_logs_ui_redacts_bot_token(self):
         orig_tok = app.BOT_TOKEN
         try:
