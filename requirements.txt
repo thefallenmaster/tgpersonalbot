@@ -1,4 +1,7 @@
 python-telegram-bot==21.6
 flask==3.0.3
-yfinance==0.2.50
+gunicorn==23.0.0
+yfinance==1.8.0
 httpx==0.27.2
+beautifulsoup4==4.15.0
+lxml==6.2.1
