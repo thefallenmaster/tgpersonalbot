@@ -701,13 +701,13 @@ async def _decode_google_news_url(gn_url: str) -> str:
         async with _GN_SEM:
             if gn_url in DECODE_CACHE:
                 return DECODE_CACHE[gn_url]
-            for attempt in range(2):
+            for attempt in range(3):
                 resp = await client.get(gn_url, timeout=5.0)
-                if resp.status_code == 429 and attempt == 0:
-                    await asyncio.sleep(1.0)
+                if resp.status_code == 429 and attempt < 2:
+                    await asyncio.sleep(1.0 * (attempt + 1))
                     continue
                 break
-            await asyncio.sleep(0.15)
+            await asyncio.sleep(0.35)
             if resp.status_code != 200:
                 return gn_url
             if "news.google.com/" not in str(resp.url):
