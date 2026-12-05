@@ -266,6 +266,15 @@ class BotLocalTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("December 2033" in p for p in pts))
         self.assertFalse(any("cookies" in p.lower() for p in pts))
 
+    def test_clean_sentence_strips_markdown_artifacts(self):
+        raw = "## **ITC** announced __major__ deal with [Vahdam](https://example.com) and **expanded** retail."
+        cleaned = app._clean_sentence(raw)
+        self.assertNotIn("**", cleaned)
+        self.assertNotIn("__", cleaned)
+        self.assertNotIn("##", cleaned)
+        self.assertNotIn("https://example.com", cleaned)
+        self.assertIn("ITC announced major deal with Vahdam and expanded retail.", cleaned)
+
     def test_stock_detail_pages_fits_in_single_message(self):
         long_pt = "A" * 240 + "."
         items = [

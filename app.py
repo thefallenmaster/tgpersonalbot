@@ -605,11 +605,19 @@ def _analyze_news_and_move(
     else:
         move_reason = f"{state_txt} — No specific stock catalyst in recent RSS (broad market/routine move)."
 
-    # Keep emergency items first, then stock-relevant non-SEO items, then other non-SEO items.
+    # Keep emergency items first, then stock-relevant non-SEO items (preferring full-HTML publishers over JS/403 sites).
+    _LOW_EXTRACT_HOSTS = ("msn.com", "simplywall.st", "tipranks.com", "zeebiz.com")
+
+    def _is_rich_host(it: NewsItem) -> bool:
+        u = (it.resolved_url or it.link).lower()
+        return not any(h in u for h in _LOW_EXTRACT_HOSTS)
+
     display_news = list(emergency_news)
-    for item in news_pool:
-        if item not in display_news and not _SEO_NOISE_RE.search(item.title) and _is_stock_relevant(item.title, terms, symbol):
-            display_news.append(item)
+    for prefer_rich in (True, False):
+        for item in news_pool:
+            if item not in display_news and not _SEO_NOISE_RE.search(item.title) and _is_stock_relevant(item.title, terms, symbol):
+                if not prefer_rich or _is_rich_host(item):
+                    display_news.append(item)
     for item in news_pool:
         if item not in display_news and not _SEO_NOISE_RE.search(item.title):
             display_news.append(item)
@@ -646,9 +654,26 @@ _SENT_SPLIT_RE = re.compile(
 
 
 def _clean_sentence(text: str) -> str:
+    text = html.unescape(text).replace("\u200b", "").replace("\xa0", " ")
     text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"\*{1,3}|_{1,2}|`+", "", text)
+    text = re.sub(r"(?m)^#+\s*", "", text)
     text = re.sub(r"^(?:[A-Z]{2,}(?:\s+[A-Z]{2,})?\s*:\s*)", "", text)
     return re.sub(r"\s+", " ", text).strip(" -•*")
+
+
+def _expand_to_4_lines(sents: list[str]) -> list[str]:
+    if len(sents) >= 4:
+        return sents
+    expanded: list[str] = []
+    for s in sents:
+        if len(expanded) + (len(sents) - sents.index(s)) < 4 and len(s) > 90:
+            parts = [p.strip(" ,;") for p in re.split(r";\s+|,\s+(?:and|while|which|as)\s+", s) if len(p.strip()) >= 25]
+            if len(parts) > 1:
+                expanded.extend(parts)
+                continue
+        expanded.append(s)
+    return expanded
 
 
 def _format_display_url(url: str) -> str:
@@ -733,6 +758,7 @@ def _extract_4_points(html_text: str, title: str, source: str = "") -> list[str]
         if cleaned_meta:
             sents = [cleaned_meta]
 
+    sents = _expand_to_4_lines(sents)
     if len(sents) <= 4:
         return sents
 
@@ -824,7 +850,8 @@ async def _enrich_article(item: NewsItem) -> None:
             logger.debug("Article fetch failed for %s: %s", resolved, exc)
 
     if not points:
-        points = [item.rss_summary] if item.rss_summary else [item.title]
+        fallback_src = [_clean_sentence(item.rss_summary)] if item.rss_summary else [_clean_sentence(item.title)]
+        points = _expand_to_4_lines([p for p in fallback_src if p]) or [_clean_sentence(item.title)]
     item.resolved_url = resolved or item.link
     item.summary_points = points[:4]
     if fetched_ok and "news.google.com/" not in item.resolved_url:
