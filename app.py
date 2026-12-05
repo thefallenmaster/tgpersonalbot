@@ -592,8 +592,8 @@ def _clean_sentence(text: str) -> str:
 def _format_display_url(url: str) -> str:
     try:
         parsed = urllib.parse.urlsplit(url)
-        clean = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
-        return clean.rstrip("/") or url
+        host = parsed.netloc.removeprefix("www.")
+        return host or url
     except Exception:
         return url
 
@@ -674,7 +674,7 @@ def _extract_4_points(html_text: str, title: str, source: str = "") -> list[str]
     if len(sents) <= 4:
         return sents
 
-    # Pick one high-signal full sentence from each quarter to cover the whole article.
+    # Pick one high-signal full sentence from each quarter, preferring concise complete sentences.
     n = len(sents)
     picked: list[str] = []
     for q in range(4):
@@ -682,7 +682,7 @@ def _extract_4_points(html_text: str, title: str, source: str = "") -> list[str]
         hi = max(lo + 1, ((q + 1) * n) // 4)
         cand = max(
             sents[lo:hi],
-            key=lambda x: (2.0 if re.search(r"[₹%0-9]", x) else 0.0) + min(len(x), 220) / 100.0,
+            key=lambda x: (2.0 if re.search(r"[₹%0-9]", x) else 0.0) + (1.5 if len(x) <= 200 else 0.0) - len(x) / 500.0,
         )
         picked.append(cand)
     return picked
@@ -966,25 +966,25 @@ async def summary_ui(user_id: int, force: bool = False) -> tuple[str, InlineKeyb
     return text, InlineKeyboardMarkup(rows)
 
 
-def _format_article_block(idx: int, item: NewsItem) -> str:
+def _format_article_block(idx: int, item: NewsItem, pts_limit: int = 4) -> str:
     meta = f"{item.source} · {item.published}" if item.published else item.source
     prefix = "🚨 " if item.is_emergency else ""
     url = _clean_article_url(item.resolved_url or item.link)
     safe_url = html.escape(url, quote=True)
-    display_url = _format_display_url(url)
+    display_host = _format_display_url(url)
     lines = [f"<b>{idx}. {prefix}{html.escape(item.title)}</b> <i>({html.escape(meta)})</i>"]
-    pts = item.summary_points if item.summary_points else [item.title]
+    pts = (item.summary_points or [item.title])[:pts_limit]
     for pt in pts:
         lines.append(f"  • {html.escape(pt)}")
-    lines.append(f'  🔗 <a href="{safe_url}">{html.escape(display_url)}</a>')
+    lines.append(f'  🔗 <a href="{safe_url}">{html.escape(display_host)}</a>')
     return "\n".join(lines)
 
 
-def stock_detail_pages(user_id: int, symbol: str) -> list[tuple[str, InlineKeyboardMarkup | None]]:
+def stock_detail_ui(user_id: int, symbol: str) -> tuple[str, InlineKeyboardMarkup]:
     snap = SNAPSHOT_CACHE.get(user_id, {}).get(symbol)
     back_kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Summary", callback_data="menu:home")]])
     if not snap:
-        return [("⚠️ Cache cleared. Tap Back and Refresh.", back_kb)]
+        return "⚠️ Cache cleared. Tap Back and Refresh.", back_kb
 
     header_lines = [
         f"📌 <b>{html.escape(snap.name)}</b> (<code>{html.escape(snap.symbol)}</code>)",
@@ -1006,34 +1006,32 @@ def stock_detail_pages(user_id: int, symbol: str) -> list[tuple[str, InlineKeybo
             header_lines.append(f'• <a href="{safe_url}">{html.escape(item.title)}</a> <i>({html.escape(meta)})</i>')
     header_lines.append("\n🗞 <b>Article Breakdowns:</b>")
     header = "\n".join(header_lines)
+    footer = _market_status_line()
 
     if not snap.news:
-        return [(f"{header}\n<i>No headlines found.</i>", back_kb)]
+        return f"{header}\n<i>No headlines found.</i>\n{footer}", back_kb
 
-    blocks = [_format_article_block(idx, item) for idx, item in enumerate(snap.news, start=1)]
-    pages: list[str] = []
-    cur = header
-    for blk in blocks:
-        candidate = f"{cur}\n\n{blk}" if cur else blk
-        if len(candidate) <= 4000:
-            cur = candidate
-        else:
-            if cur:
-                pages.append(cur)
-            cur = blk[:4090]
-    if cur:
-        pages.append(cur)
+    # Always fit in one Telegram message (<= 4096 chars) without cutting sentences mid-way.
+    for pts_limit in (4, 3, 2, 1):
+        blocks = [_format_article_block(idx, item, pts_limit) for idx, item in enumerate(snap.news, start=1)]
+        candidate = f"{header}\n\n" + "\n\n".join(blocks) + f"\n{footer}"
+        if len(candidate) <= 4050 or pts_limit == 1:
+            if len(candidate) <= 4090:
+                return candidate, back_kb
+            # If still > 4090 even at 1 point/article, keep as many full articles as fit.
+            cur = header
+            for blk in blocks:
+                nxt = f"{cur}\n\n{blk}"
+                if len(nxt) + len(footer) + 2 <= 4090:
+                    cur = nxt
+                else:
+                    break
+            return f"{cur}\n{footer}", back_kb
+    return f"{header}\n{footer}", back_kb
 
-    pages[-1] = f"{pages[-1]}\n{_market_status_line()}"
-    return [(txt, back_kb if i == len(pages) - 1 else None) for i, txt in enumerate(pages)]
 
-
-def stock_detail_ui(user_id: int, symbol: str) -> tuple[str, InlineKeyboardMarkup]:
-    pages = stock_detail_pages(user_id, symbol)
-    txt, kb = pages[0]
-    if kb is None:
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Summary", callback_data="menu:home")]])
-    return txt, kb
+def stock_detail_pages(user_id: int, symbol: str) -> list[tuple[str, InlineKeyboardMarkup | None]]:
+    return [stock_detail_ui(user_id, symbol)]
 
 
 def settings_ui(user_id: int) -> tuple[str, InlineKeyboardMarkup]:

@@ -168,7 +168,7 @@ class BotLocalTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Embassy Q3 update", detail_text)
             self.assertIn("Occupancy improved across Bengaluru parks.", detail_text)
             self.assertIn("Management guided for steady leasing demand.", detail_text)
-            self.assertIn("🔗 <a href=\"https://example.com/1\">https://example.com/1</a>", detail_text)
+            self.assertIn('🔗 <a href="https://example.com/1">example.com</a>', detail_text)
 
             # Open settings, cycle news limit, set alert, add stock, set keyword, delete stock
             upd_cfg, q_cfg = _make_update(user_id=1001, data="cfg:home")
@@ -266,7 +266,7 @@ class BotLocalTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("December 2033" in p for p in pts))
         self.assertFalse(any("cookies" in p.lower() for p in pts))
 
-    def test_stock_detail_pages_splits_long_articles_without_truncating(self):
+    def test_stock_detail_pages_fits_in_single_message(self):
         long_pt = "A" * 240 + "."
         items = [
             app.NewsItem(
@@ -283,13 +283,12 @@ class BotLocalTests(unittest.IsolatedAsyncioTestCase):
             "TCS.NS": app.StockSnapshot("TCS.NS", "Tata Consultancy Services Limited", "NSE", 2546.0, 1.84, items)
         }
         pages = app.stock_detail_pages(1001, "TCS.NS")
-        self.assertGreater(len(pages), 1)
-        for txt, _ in pages:
-            self.assertLessEqual(len(txt), 4096)
-        combined = "\n".join(txt for txt, _ in pages)
-        self.assertIn("https://example.com/news/6", combined)
-        self.assertNotIn("utm_source", combined)
-        self.assertEqual(combined.count(long_pt), 24)
+        self.assertEqual(len(pages), 1)
+        txt, kb = pages[0]
+        self.assertLessEqual(len(txt), 4096)
+        self.assertIsNotNone(kb)
+        self.assertIn("https://example.com/news/1", txt)
+        self.assertNotIn("utm_source", txt)
 
     def test_market_status_line(self):
         from datetime import datetime
