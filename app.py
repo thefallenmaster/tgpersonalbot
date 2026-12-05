@@ -133,6 +133,7 @@ class UserConfig:
 
 SNAPSHOT_CACHE: dict[int, dict[str, StockSnapshot]] = {}
 ARTICLE_CACHE: dict[str, tuple[str, list[str]]] = {}
+DECODE_CACHE: dict[str, str] = {}
 CONFIG_CACHE: dict[tuple[str, int], UserConfig] = {}
 NAME_CACHE: dict[str, str] = {}
 ACTIVE_TASKS: dict[int, dict[str, asyncio.Task]] = {}
@@ -687,33 +688,51 @@ def _extract_4_points(html_text: str, title: str, source: str = "") -> list[str]
     return picked
 
 
+_GN_SEM = asyncio.Semaphore(1)
+
+
 async def _decode_google_news_url(gn_url: str) -> str:
     if "news.google.com/" not in gn_url:
         return gn_url
+    if gn_url in DECODE_CACHE:
+        return DECODE_CACHE[gn_url]
     client = _get_http_client()
     try:
-        resp = await client.get(gn_url, timeout=4.5)
-        if "news.google.com/" not in str(resp.url):
-            return str(resp.url)
-        soup = BeautifulSoup(resp.text, "lxml")
-        wiz = soup.select_one("c-wiz[data-p]")
-        if not wiz or not wiz.get("data-p"):
-            return str(resp.url)
-        obj = json.loads(str(wiz["data-p"]).replace("%.@.", '["garturlreq",'))
-        payload = {"f.req": json.dumps([[["Fbv4je", json.dumps(obj[:-6] + obj[-2:]), "null", "generic"]]])}
-        dec = await client.post("https://news.google.com/_/DotsSplashUi/data/batchexecute", data=payload, timeout=4.5)
-        for line in dec.text.splitlines():
-            if "garturlres" in line:
-                inner = json.loads(json.loads(line)[0][2])
-                if len(inner) > 1 and str(inner[1]).startswith("http"):
-                    return str(inner[1])
+        async with _GN_SEM:
+            if gn_url in DECODE_CACHE:
+                return DECODE_CACHE[gn_url]
+            for attempt in range(2):
+                resp = await client.get(gn_url, timeout=5.0)
+                if resp.status_code == 429 and attempt == 0:
+                    await asyncio.sleep(1.0)
+                    continue
+                break
+            await asyncio.sleep(0.15)
+            if resp.status_code != 200:
+                return gn_url
+            if "news.google.com/" not in str(resp.url):
+                DECODE_CACHE[gn_url] = str(resp.url)
+                return DECODE_CACHE[gn_url]
+            soup = BeautifulSoup(resp.text, "lxml")
+            wiz = soup.select_one("c-wiz[data-p]")
+            if not wiz or not wiz.get("data-p"):
+                return gn_url
+            obj = json.loads(str(wiz["data-p"]).replace("%.@.", '["garturlreq",'))
+            payload = {"f.req": json.dumps([[["Fbv4je", json.dumps(obj[:-6] + obj[-2:]), "null", "generic"]]])}
+            dec = await client.post("https://news.google.com/_/DotsSplashUi/data/batchexecute", data=payload, timeout=5.0)
+            for line in dec.text.splitlines():
+                if "garturlres" in line:
+                    inner = json.loads(json.loads(line)[0][2])
+                    if len(inner) > 1 and str(inner[1]).startswith("http"):
+                        DECODE_CACHE[gn_url] = str(inner[1])
+                        return DECODE_CACHE[gn_url]
     except Exception as exc:
         logger.debug("GN decode failed for %s: %s", gn_url, exc)
     return gn_url
 
 
 async def _enrich_article(item: NewsItem) -> None:
-    if item.summary_points:
+    if len(item.summary_points) > 1:
         return
     cached = ARTICLE_CACHE.get(item.link)
     if cached:
@@ -722,6 +741,7 @@ async def _enrich_article(item: NewsItem) -> None:
 
     resolved = await _decode_google_news_url(item.link)
     points: list[str] = []
+    fetched_ok = False
     if resolved and "news.google.com/" not in resolved:
         try:
             resp = await _get_http_client().get(
@@ -735,6 +755,7 @@ async def _enrich_article(item: NewsItem) -> None:
                 timeout=5.0,
             )
             if resp.status_code == 200 and resp.text:
+                fetched_ok = True
                 points = _extract_4_points(resp.text, item.title, item.source)
         except Exception as exc:
             logger.debug("Article fetch failed for %s: %s", resolved, exc)
@@ -743,7 +764,8 @@ async def _enrich_article(item: NewsItem) -> None:
         points = [item.title]
     item.resolved_url = resolved or item.link
     item.summary_points = points[:4]
-    ARTICLE_CACHE[item.link] = (item.resolved_url, list(item.summary_points))
+    if fetched_ok and "news.google.com/" not in item.resolved_url:
+        ARTICLE_CACHE[item.link] = (item.resolved_url, list(item.summary_points))
 
 
 async def ensure_article_summaries(snap: StockSnapshot) -> None:
