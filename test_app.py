@@ -266,6 +266,20 @@ class BotLocalTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("December 2033" in p for p in pts))
         self.assertFalse(any("cookies" in p.lower() for p in pts))
 
+    def test_logs_ui_redacts_bot_token(self):
+        orig_tok = app.BOT_TOKEN
+        try:
+            app.BOT_TOKEN = "999999:SECRET_TOKEN_ABC"
+            app._LOG_BUFFER.clear()
+            app.logger.info("Polling https://api.telegram.org/bot999999:SECRET_TOKEN_ABC/getUpdates")
+            text, kb = app.logs_ui()
+            self.assertIn("Recent Bot Logs", text)
+            self.assertIn("***", text)
+            self.assertNotIn("SECRET_TOKEN_ABC", text)
+            self.assertIn("cfg:logs", str(kb))
+        finally:
+            app.BOT_TOKEN = orig_tok
+
     def test_english_only_filters_hindi_and_foreign_text(self):
         self.assertFalse(app._is_english_text("ज्योती लैब्स शेयर प्राइस आज"))
         self.assertFalse(app._is_english_url("https://www.aajtak.in/business/stock/xyz"))

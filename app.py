@@ -10,6 +10,7 @@ import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -38,6 +39,24 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("tgpersonalbot")
+
+_LOG_BUFFER: deque[str] = deque(maxlen=80)
+
+
+class _RingBufferHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = self.format(record)
+            if BOT_TOKEN:
+                msg = msg.replace(BOT_TOKEN, "***")
+            _LOG_BUFFER.append(msg)
+        except Exception:
+            pass
+
+
+_ring_handler = _RingBufferHandler()
+_ring_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", datefmt="%H:%M:%S"))
+logging.getLogger().addHandler(_ring_handler)
 
 # --- Config ---
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
@@ -1210,8 +1229,25 @@ def settings_ui(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
                 InlineKeyboardButton(f"🔎 Keyword {sym.split('.')[0]}", callback_data=f"cfg:kw:{sym}"),
             ])
 
-    rows.append([InlineKeyboardButton("⬅️ Back to Summary", callback_data="menu:home")])
+    rows.append([
+        InlineKeyboardButton("📋 Logs", callback_data="cfg:logs"),
+        InlineKeyboardButton("⬅️ Back to Summary", callback_data="menu:home"),
+    ])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def logs_ui() -> tuple[str, InlineKeyboardMarkup]:
+    recent = list(_LOG_BUFFER)[-25:]
+    body = html.escape("\n".join(recent)) if recent else "No logs captured yet."
+    if len(body) > 3700:
+        body = body[-3700:]
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🔄 Refresh Logs", callback_data="cfg:logs"),
+            InlineKeyboardButton("⬅️ Back to Settings", callback_data="cfg:home"),
+        ]
+    ])
+    return f"📋 <b>Recent Bot Logs</b>\n<pre>{body}</pre>", kb
 
 
 # --- Handlers ---
@@ -1334,6 +1370,10 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     elif data == "cfg:home":
         PENDING_INPUT.pop(uid, None)
         text, kb = settings_ui(uid)
+        await _safe_edit(q, text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    elif data == "cfg:logs":
+        PENDING_INPUT.pop(uid, None)
+        text, kb = logs_ui()
         await _safe_edit(q, text, reply_markup=kb, parse_mode=ParseMode.HTML)
     elif data.startswith("cfg:add:"):
         exch = data.split(":", 2)[2]
